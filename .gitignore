@@ -1,0 +1,54 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Private, copyrighted, or assessment-sensitive data
+data/
+private_data/
+NEKB/
+NEKG/
+md/
+excel/
+faiss_index/
+vector_store/
+pre_train_model/
+model_cache/
+runs*/
+results*/
+outputs*/
+*.json
+*.jsonl
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.docx
+*.doc
+*.pdf
+*.pptx
+*.txt
+!requirements.txt
+*.log
+*.eni
+*.db
+*.sqlite*
+*.faiss
+*.index
+
+# Python and editor artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+
+# CodeGraph and local review artifacts
+.codegraph/
