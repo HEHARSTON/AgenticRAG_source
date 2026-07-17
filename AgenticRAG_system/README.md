@@ -29,7 +29,7 @@
 
 ## 环境配置
 
-建议使用Python 3.10至3.12创建独立环境，并将`.env.example`复制为本地`.env`。
+建议使用Python 3.10至3.13创建独立环境，并将`.env.example`复制为本地`.env`。
 
 ```bash
 python -m pip install -r requirements.txt
