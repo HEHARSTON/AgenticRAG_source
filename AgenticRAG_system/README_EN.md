@@ -29,7 +29,7 @@ In the post-examination debriefing setting, authorized and expert-reviewed item 
 
 ## Local Setup
 
-Python 3.10 to 3.12 is recommended. Create an isolated environment and copy `.env.example` to a local `.env` file.
+Python 3.10 to 3.13 is recommended. Create an isolated environment and copy `.env.example` to a local `.env` file.
 
 ```bash
 python -m pip install -r requirements.txt
