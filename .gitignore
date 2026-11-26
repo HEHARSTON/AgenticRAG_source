@@ -22,6 +22,7 @@ outputs*/
 *.json
 *.jsonl
 *.csv
+!AgenticRAG_data/*.csv
 *.tsv
 *.xlsx
 !AgenticRAG_data/*.xlsx
