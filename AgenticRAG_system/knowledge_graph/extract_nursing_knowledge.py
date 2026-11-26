@@ -1,9 +1,13 @@
 import os
+import sys
 import json
 import glob
 from typing import Optional, List, Dict, Union, Generator
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from nekg_schema import ENTITY_TYPES, RELATIONS
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -105,12 +109,39 @@ def process_json_response(response: str) -> Optional[dict]:
         return None
 
 
-def extract_knowledge_from_node(node, client, model, parent_title="", grandparent_title="", counter=0, json_file=None, json_data=None):
+def build_extraction_prompt(text_content, subject="", chapter="", section="", heading=""):
+    """Assemble subject, chapter, section, and heading cues around one passage."""
+    lines = []
+    if subject:
+        lines.append(f"学科: {subject}")
+    if chapter:
+        lines.append(f"章节: {chapter}")
+    if section:
+        lines.append(f"小节: {section}")
+    if heading:
+        lines.append(f"标题: {heading}")
+    context = "\n".join(lines)
+    entity_list = "、".join(ENTITY_TYPES)
+    relation_list = "、".join(RELATIONS)
+    return f"""{context}
+
+请按系统规则从以下护理专业文本中抽取实体与关系。
+主体类型和客体类型只能取以下13类：{entity_list}。
+关系只能取以下12类并保持规定方向：{relation_list}。
+忽略时间、数值、整句描述和操作步骤。若文本定义了专业术语，将定义抽成关系“定义为”，不要改写成节点属性。参考范围和别名仍作为属性，不要建成关系。
+
+{text_content}
+
+请只返回JSON数组。没有明确的实体关系时返回 []。
+"""
+
+
+def extract_knowledge_from_node(node, client, model, parent_title="", grandparent_title="", counter=0, json_file=None, json_data=None, subject=""):
     """递归处理节点，抽取知识并添加结果
     
     Args:
         node: 当前处理的节点
-        client: OllamaWrapper客户端实例
+        client: 抽取客户端实例
         model: 使用的模型名称
         parent_title: 父节点标题
         grandparent_title: 祖父节点标题
@@ -140,20 +171,13 @@ def extract_knowledge_from_node(node, client, model, parent_title="", grandparen
                 # 提取文本内容
                 text_content = content_item.get("content", "")
                 
-                # 构建动态提示词，包含上下文信息
-                context = f"章节: {grandparent_title}" if grandparent_title else ""
-                context += f"\n小节: {parent_title}" if parent_title else ""
-                context += f"\n当前标题: {current_title}" if current_title else ""
-                
-                prompt = f"""
-                {context}
-                
-                请按系统规则从以下护理专业文本中抽取规范的实体与关系（忽略时间、数值、整句描述、注意事项等非概念内容；遇到名词定义请抽为“名词解释/定义为”）：
-                
-                {text_content}
-                
-                请返回JSON格式的实体关系列表。如果没有明确的实体关系，请返回空数组 []。
-                """
+                prompt = build_extraction_prompt(
+                    text_content,
+                    subject=subject,
+                    chapter=grandparent_title,
+                    section=parent_title,
+                    heading=current_title,
+                )
                 
                 # 获取模型响应
                 response = client.chat(model, [{"role": "user", "content": prompt}])
@@ -194,7 +218,8 @@ def extract_knowledge_from_node(node, client, model, parent_title="", grandparen
                     grandparent_title=parent_title,
                     counter=counter,
                     json_file=json_file,
-                    json_data=json_data
+                    json_data=json_data,
+                    subject=subject,
                 )
                 counter = sub_counter
                 save_flag = save_flag or sub_save_flag
@@ -212,19 +237,13 @@ def extract_knowledge_from_node(node, client, model, parent_title="", grandparen
                 # 处理子文本内容
                 text_content = child.get("content", "")
                 
-                context = f"章节: {grandparent_title}" if grandparent_title else ""
-                context += f"\n小节: {parent_title}" if parent_title else ""
-                context += f"\n当前标题: {current_title}" if current_title else ""
-                
-                prompt = f"""
-                {context}
-                
-                请按系统规则从以下护理专业文本中抽取规范的实体与关系（忽略时间、数值、整句描述、注意事项等非概念内容；遇到名词定义请抽为“名词解释/定义为”）：
-                
-                {text_content}
-                
-                请返回JSON格式的实体关系列表。如果没有明确的实体关系，请返回空数组 []。
-                """
+                prompt = build_extraction_prompt(
+                    text_content,
+                    subject=subject,
+                    chapter=grandparent_title,
+                    section=parent_title,
+                    heading=current_title,
+                )
                 
                 response = client.chat(model, [{"role": "user", "content": prompt}])
                 
@@ -294,7 +313,8 @@ def process_json_files(json_dir, client, model):
                             node, client, model, 
                             counter=content_counter,
                             json_file=json_file,
-                            json_data=json_data
+                            json_data=json_data,
+                            subject=json_data.get("subject", ""),
                         )
                         content_counter = new_counter
                         file_modified = file_modified or need_save
@@ -312,13 +332,10 @@ def process_json_files(json_dir, client, model):
                         # 处理顶级文本节点
                         if node.get("content"):
                             text_content = node.get("content", "")
-                            prompt = f"""
-                            请按系统规则从以下护理专业文本中抽取规范的实体与关系（忽略时间、数值、整句描述、注意事项等非概念内容；遇到名词定义请抽为“名词解释/定义为”）：
-                            
-                            {text_content}
-                            
-                            请返回JSON格式的实体关系列表。如果没有明确的实体关系，请返回空数组 []。
-                            """
+                            prompt = build_extraction_prompt(
+                                text_content,
+                                subject=json_data.get("subject", ""),
+                            )
                             
                             response = client.chat(model, [{"role": "user", "content": prompt}])
                             
@@ -394,11 +411,10 @@ def main():
     - 生理作用 PHYSIOLOGICAL：器官/结构 → 生理功能
     - 相关 RELATED_TO：实体 → 实体（弱关联兜底；**疾病/人群→健康教育内容亦归此类**，不单设“健康指导”关系；尽量少用）
 
-    ### 四、属性而非关系（重要）
-    下列内容**不要抽成关系**，它们作为节点属性单独维护：
-    - 术语的**定义/释义**（“X 是指/是一种/定义为…”）→ 作为该名词节点的释义属性，不建“定义为”边；
-    - 检查指标的**正常值/参考范围**（如“正常 5～12cmH₂O”）→ 作为该指标节点的属性，不建“参考范围”边；
-    - 术语的**别名/又称/简称**（“X 又称 Y”）→ 作为该术语节点的 `alias` 属性，不建“别名”边。
+    ### 四、术语定义与属性
+    - 若文本在给专业术语下定义（“是指 / 是一种 / 定义为”），必须抽成关系，relation 使用“定义为”（对应 definition of / defined as）。主体是被定义术语，类型用“名词解释”；客体是简洁的概念名，不要把整句释义当作客体。
+    - 检查指标的正常值或参考范围仍作为属性，不建关系。
+    - 术语的别名、又称或简称仍作为 alias 属性，不建关系。
 
     ### 五、输出格式
     - 仅输出JSON数组，每个元素含 subject、subject_type、relation、object、object_type 五个字段；
@@ -411,7 +427,7 @@ def main():
     [
       {"subject":"肺炎","subject_type":"疾病","relation":"表现为","object":"发热","object_type":"症状体征"},
       {"subject":"洋地黄","subject_type":"药物","relation":"主治","object":"心力衰竭","object_type":"疾病"},
-      {"subject":"压力性损伤","subject_type":"并发症","relation":"风险因素","object":"长期卧床","object_type":"人群特征"}
+      {"subject":"长期卧床","subject_type":"病因危险因素","relation":"风险因素","object":"压力性损伤","object_type":"并发症"}
     ]
     ```
     错误示例（**禁止**这样抽取）：
@@ -428,9 +444,17 @@ def main():
     client = ExtractionClient(system=system, temperature=extraction_temperature)
     model = os.environ.get("NEKG_EXTRACTION_MODEL", "gpt-5.5")
 
-    # 设置输入路径
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    json_dir = os.path.join(current_dir, "data", "json")  # 解析后的JSON文件目录
+    repo_root = Path(__file__).resolve().parents[1]
+    configured = os.environ.get("NEKG_JSON_DIR", "")
+    candidates = []
+    if configured:
+        configured_path = Path(configured)
+        candidates.append(configured_path if configured_path.is_absolute() else repo_root / configured_path)
+    candidates.extend([
+        repo_root / "private_data" / "NEKG" / "json",
+        Path(__file__).resolve().parent / "data" / "json",
+    ])
+    json_dir = next((str(path) for path in candidates if path.exists()), str(candidates[0]))
 
     # 确保JSON目录存在
     if not os.path.exists(json_dir):

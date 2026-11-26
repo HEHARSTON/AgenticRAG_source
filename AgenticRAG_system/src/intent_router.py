@@ -13,9 +13,6 @@ import json
 import re
 from typing import Callable, Iterable, List, Optional
 
-from prompt_schemas import DEBRIEF_STAGES
-
-
 SIMPLE_DEBRIEFING = "simple_debriefing"
 MULTI_HOP_DEBRIEFING = "multi_hop_debriefing"
 NON_KB_QUERY = "non_kb_query"
@@ -138,7 +135,7 @@ class IntentRouter:
         return self._compact(text)[:n]
 
     def _is_non_kb(self, query: str, stage: str) -> bool:
-        if stage in DEBRIEF_STAGES or stage == "mcq_answer_only":
+        if stage == "mcq_answer_only":
             return False
         if any(cue.lower() in query.lower() for cue in NON_KB_CUES):
             return not any(cue in query for cue in NURSING_CUES)

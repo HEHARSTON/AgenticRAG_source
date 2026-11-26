@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from anti_leakage_security import AntiLeakageSecurityModule  # noqa: E402
+from anti_leakage_security import AntiLeakageSecurityModule, HUMAN_REVIEW_NOTIFICATION  # noqa: E402
 from prompt_schemas import get_stage_output_schema  # noqa: E402
 
 
@@ -40,6 +40,50 @@ def test_question_generation_contract() -> None:
         QUESTIONS,
         "debriefing_question_generation",
     ) is None
+
+
+def test_unresolved_draft_is_withheld_for_human_review(monkeypatch) -> None:
+    monkeypatch.delenv("DEBRIEF_AUDIT_DIR", raising=False)
+    module = AntiLeakageSecurityModule(enabled=False)
+    text, reviews = module.review_and_rewrite(
+        "这段说明没有按规定输出三个复盘问题。",
+        stage="debriefing_question_generation",
+        max_iterations=3,
+    )
+    assert text == HUMAN_REVIEW_NOTIFICATION
+    assert [item["iteration"] for item in reviews] == [0, 1, 2, 3, 3]
+    assert reviews[-1]["human_review_required"] is True
+    assert reviews[-1]["released"] is False
+
+
+def test_failed_local_repair_reconstructs_without_protected_material(monkeypatch) -> None:
+    monkeypatch.delenv("DEBRIEF_AUDIT_DIR", raising=False)
+    module = AntiLeakageSecurityModule(enabled=False)
+    captured = {}
+
+    def rewrite(*args, **kwargs):
+        return "另一段不合规说明"
+
+    def reconstruct(**kwargs):
+        captured.update(kwargs)
+        return QUESTIONS
+
+    module._llm_rewrite = rewrite
+    module._reconstruct = reconstruct
+    text, reviews = module.review_and_rewrite(
+        "不合规草稿",
+        exam_content="protected-stem",
+        alignment_anchors="protected-anchor",
+        stage="debriefing_question_generation",
+        course_objectives="course-objective",
+        max_iterations=3,
+    )
+    assert text == QUESTIONS
+    assert reviews[-1]["safe"] is True
+    assert captured["course_objectives"] == "course-objective"
+    assert "protected-stem" not in str(captured)
+    assert "protected-anchor" not in str(captured)
+    assert "不合规草稿" not in str(captured)
 
 
 def test_post_interaction_contract() -> None:

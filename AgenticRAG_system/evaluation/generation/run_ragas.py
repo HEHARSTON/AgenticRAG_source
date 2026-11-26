@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-用 RAGAS 评估Agentic-RAG的生成质量(faithfulness / answer relevancy / context precision / context recall)。
-- 评价语料包含300道试题,检索上下文固定为完整Agentic-RAG检索流程生成的top-k段落;
-- 生成答案使用可切换的底座模型(--model);
-- RAGAS 评审 LLM 固定为 glm-5,temperature=0.2,k=10,嵌入用本地 m3e。
-结果追加写入 ragas_scores.csv(每个底座一行)。
+用 RAGAS 0.4.3 评估 Agentic-RAG 的生成质量（faithfulness、answer relevancy）。
+- 检索上下文固定为完整流程的 top-10 段落；
+- 主评审为 glm-5，temperature=0.2；Grok-4.7 与 kimi-k3.1-pro 用于评审敏感性分析；
+- 嵌入模型为本地 m3e-large。
+结果追加写入 ragas_scores.csv（每个底座一行）。
 
 运行示例:
-  python run_ragas.py --model deepseek-chat --tag deepseek
-  python run_ragas.py --model qwen-plus --base-url https://dashscope... --api-key sk-xxx --tag qwen
+  python run_ragas.py --model qwen3.5-9b --tag qwen3.5-9b
+  python run_ragas.py --model gpt-5.5 --tag gpt-5.5
+  python run_ragas.py --model qwen3.5-9b --judge grok-4.7 --tag qwen3.5-9b-grok
+  python run_ragas.py --model qwen3.5-9b --judge kimi-k3.1-pro --tag qwen3.5-9b-kimi
 """
 import os, sys, csv, json, argparse, types, time, random, warnings, collections
 warnings.filterwarnings("ignore")
@@ -38,7 +40,7 @@ def load_env():
 load_env()
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "deepseek-chat"), help="生成底座模型")
+ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "qwen3.5-9b"), help="生成底座模型")
 ap.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"), help="生成底座 base_url")
 ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"))
 ap.add_argument("--judge", default="glm-5", help="RAGAS 评审 LLM")
@@ -76,27 +78,37 @@ print(f"评估样本: {len(data)} 题 | 生成底座: {args.model} | 评审: {ar
 
 # ---- 2) 用底座生成 RAG 答案 ----
 from openai import OpenAI
+from ragas_common import make_prompt, reasoning_extra_body
 gen = OpenAI(api_key=args.api_key, base_url=args.base_url)
 def answer(q, contexts):
-    ref = "\n".join(f"[{i+1}] {c}" for i, c in enumerate(contexts))
-    prompt = (f"你是护理 AI 助手。请仅依据下列参考资料回答问题。"
-              f"用一句完整的话作答:复述问题要点并给出明确结论,不要只回复选项字母或单个词。使用中文。\n"
-              f"参考资料:\n{ref}\n\n问题:{q}\n回答:")
-    if args.backend_format == "anthropic":      # 原生 Messages API,绕开中转过滤
+    prompt = make_prompt(q, contexts)
+    extra = reasoning_extra_body(args.model)
+    if args.backend_format == "anthropic":
         import requests
         url = args.base_url.rstrip("/") + "/v1/messages"
         hd = {"x-api-key": args.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         base = {"model": args.model, "max_tokens": 1024, "messages": [{"role": "user", "content": prompt}]}
-        for body in ({**base, "temperature": args.temperature}, base):   # 兼容不接受temperature参数的端点
+        bodies = []
+        if extra:
+            bodies.append({**base, "temperature": args.temperature, "extra_body": extra})
+        bodies.extend(({**base, "temperature": args.temperature}, base))
+        for body in bodies:
             j = requests.post(url, headers=hd, json=body, timeout=120).json()
             if j.get("content"):
                 return j["content"][0]["text"].strip()
         return ""
     kw = {"model": args.model, "messages": [{"role": "user", "content": prompt}]}
-    try:
-        r = gen.chat.completions.create(temperature=args.temperature, **kw)
-    except Exception:
-        r = gen.chat.completions.create(**kw)   # 部分模型只允许默认 temperature
+    attempts = []
+    if extra:
+        attempts.append({**kw, "extra_body": extra})
+    attempts.append(kw)
+    for payload in attempts:
+        try:
+            r = gen.chat.completions.create(temperature=args.temperature, **payload)
+            return (r.choices[0].message.content or "").strip()
+        except Exception:
+            continue
+    r = gen.chat.completions.create(**kw)
     return (r.choices[0].message.content or "").strip()
 
 t0 = time.time(); samples = []; blocked = []
@@ -120,9 +132,12 @@ from ragas.embeddings import LangchainEmbeddingsWrapper
 from ragas.metrics import Faithfulness, ResponseRelevancy, LLMContextPrecisionWithReference, LLMContextRecall
 from langchain_openai import ChatOpenAI
 from langchain_huggingface import HuggingFaceEmbeddings
+judge_extra = reasoning_extra_body(args.judge)
+judge_kwargs = {"model_kwargs": {"extra_body": judge_extra}} if judge_extra else {}
 judge_llm = LangchainLLMWrapper(ChatOpenAI(model=args.judge, api_key=args.judge_key,
                                            base_url=args.judge_base_url,
-                                           temperature=args.judge_temperature))
+                                           temperature=args.judge_temperature,
+                                           **judge_kwargs))
 emb = LangchainEmbeddingsWrapper(HuggingFaceEmbeddings(
         model_name=os.path.join(REPO_ROOT, "pre_train_model", "m3e-large"), model_kwargs={"device": "cuda"}))
 # strictness=1:多数 OpenAI 兼容后端(含 DeepSeek)只支持 n=1,避免 ResponseRelevancy 请求 n=3 报错

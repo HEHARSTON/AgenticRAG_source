@@ -106,6 +106,11 @@ class SessionManager:
         )
 
 
+SYSTEM_SCOPE_REPLY = (
+    "本系统用于护理专业考后复盘，可根据课程资料生成复盘问题、概念解释、学习建议和可追溯依据。"
+)
+
+
 def is_identity_question(query: str) -> bool:
     identity_keywords = ['你是谁', '你是什么', '介绍自己', '你能做什么', '你叫什么']
     return any(keyword in query for keyword in identity_keywords)
@@ -113,9 +118,10 @@ def is_identity_question(query: str) -> bool:
 
 def direct_llm_response(llm, query: str, history: str = ""):
     if is_identity_question(query):
-        return "我是基于知识库的AI护理问答助手，很高兴为您服务。"
+        return SYSTEM_SCOPE_REPLY
 
-    prompt = f"""请作为AI护理问答助手，专业且简洁地回答以下问题。
+    prompt = f"""请作为护理教育考后复盘系统，依据课程资料专业、简洁地回答。
+                如果依据不足，请说明依据有限，并只给出概念层面的一般性指导，不要编造来源。
                 如果有对话历史，请参考历史上下文。
 
                 对话历史:
@@ -142,9 +148,8 @@ def get_emb_bm25_merge(faiss_context, bm25_context, query: str, history: str = "
             break
         bm25_ans += doc.page_content
 
-    prompt_template = """请基于以下参考信息和对话历史回答用户的问题。
-                        如果参考信息中包含相关内容，请基于参考信息进行回答。
-                        如果参考信息中没有相关内容，请直接使用你的知识进行回答。
+    prompt_template = """请作为护理教育考后复盘系统，基于以下参考信息和对话历史回答。
+                        优先依据参考信息。如果参考信息不足，请说明依据有限，并只给出概念层面的一般性指导，不要编造来源。
                         答案需要简洁专业，使用中文回答。
 
                         对话历史:
@@ -165,9 +170,8 @@ def get_emb_bm25_merge(faiss_context, bm25_context, query: str, history: str = "
 
 
 def get_rerank(emb_ans, query: str, history: str = ""):
-    prompt_template = """请基于以下参考信息和对话历史回答用户的问题。
-                        如果参考信息中包含相关内容，请基于参考信息进行回答。
-                        如果参考信息中没有相关内容，请直接使用你的知识进行回答。
+    prompt_template = """请作为护理教育考后复盘系统，基于以下参考信息和对话历史回答。
+                        优先依据参考信息。如果参考信息不足，请说明依据有限，并只给出概念层面的一般性指导，不要编造来源。
                         答案需要简洁专业，使用中文回答。
 
                         对话历史:
@@ -205,7 +209,7 @@ def process_query(query: str, faissretriever, bm25, llm, rerank, session: ChatSe
     """处理查询的主要函数"""
     try:
         if is_identity_question(query):
-            answer = "我是基于知识库的AI护理问答助手，很高兴为您服务。"
+            answer = SYSTEM_SCOPE_REPLY
             session.add_message("user", query)
             session.add_message("assistant", answer)
             return answer
@@ -324,7 +328,7 @@ async def stream_process_query(
     try:
         # 处理身份询问
         if any(keyword in query for keyword in ['你是谁', '你是什么', '介绍自己']):
-            answer = "我是基于知识库的AI护理问答助手，很高兴为您服务。"
+            answer = SYSTEM_SCOPE_REPLY
             session.add_message("user", query)
             session.add_message("assistant", answer)
             for char in answer:
@@ -502,13 +506,19 @@ async def get_session_info(session_id: str):
     raise HTTPException(status_code=404, detail="Session not found")
 
 # ============================================================
-# Agentic-RAG 考后复盘(debriefing)模块 —— 复盘问题实时改写 + 文档上传
-#   - BM25与FAISS结果经RRF融合，多跳任务按意图路由加入图检索证据，候选结果统一重排序;
-#   - 生成"复盘问题"而非答案,经反泄露安全改写后返回;不复现原题/答案。
+# Agentic-RAG 考后复盘模块
+#   - 简单复盘使用 BM25 与 FAISS 的倒数排名融合；多跳复盘再汇入图检索证据并统一重排序。
+#   - 生成复盘问题、概念解释、学习建议和可追溯依据；未通过审查的草稿最多改写三次，仍未通过则转人工复核。
 # ============================================================
-DEBRIEF_PROMPT = """You are the LLM generation module for an Agentic-RAG nursing post-examination debriefing system.
+DEBRIEF_PROMPT = """You are the LLM generation module for a source-grounded Agentic-RAG nursing post-examination debriefing system.
 
-Your task is to generate safe, concept-focused post-exam debriefing content grounded in the retrieved evidence, supporting learning WITHOUT leaking protected examination content. Respond in the SAME language as the examination content (default: 简体中文).
+Apply these prompt strategies internally and do not label them in the output:
+1. Role-based prompting: write as the generation module of a post-examination debriefing system for nursing learners.
+2. Evidence-grounded prompting: use the retrieved passages as the knowledge source and do not invent facts or sources.
+3. Chain-of-thought guidance: before writing, identify the target concept, the learner-error focus, the supporting evidence, and the relevant NCJMM process. Do not reveal this reasoning.
+4. Reflection prompts: move from conceptual identification, through reasoning calibration, to clinical transfer and reflection.
+
+Your task is to generate concept-focused post-exam debriefing content grounded in the retrieved evidence, supporting learning without leaking protected examination content. Respond in the SAME language as the examination content (default: 简体中文).
 
 Inputs:
 - Stage: {stage}   (one of: "debriefing_question_generation", "post_interaction_explanation")
@@ -520,8 +530,8 @@ Inputs:
 {exam_content}
 - Student query or uploaded question context:
 {student_query}
-- Simulated incorrect student answer:
-{simulated_incorrect_answer}
+- Learner-error information:
+{learner_error}
 - Student interaction or reflection response:
 {student_response}
 - Subject domain:
@@ -538,7 +548,7 @@ Inputs:
 {dialogue_history}
 
 NPDB-30 and NCJMM alignment:
-1. Read the examination content, simulated incorrect student answer, subject domain, NCJMM process, and item type together before generating the debriefing content.
+1. Read the examination content, learner-error information, subject domain, NCJMM process, and item type together before generating the debriefing content.
 2. Conceptual identification: identify the key clinical cues and relevant nursing concepts. Align this question with NCJMM Recognize Cues and the relevant part of Analyze Cues.
 3. Reasoning calibration: help the learner reconsider misconceptions, unsafe assumptions, and prioritization errors. Align this question with NCJMM Analyze Cues, Prioritize Hypotheses, and Generate Solutions.
 4. Clinical transfer and reflection: apply the revised reasoning to a similar situation and identify an appropriate nursing action or monitoring priority. Align this question with NCJMM Take Actions and Evaluate Outcomes.
@@ -733,7 +743,7 @@ def debrief_retrieve(route_or_query, k: int = RERANK_SIZE):
             break
         source_label = _source_label(doc, len(sources) + 1)
         ctx += f"[{len(sources)+1}] ({source_label}) {t}\n"
-        sources.append(f"[{len(sources)+1}] {source_label} | {t[:160]}")
+        sources.append(source_label)
         total += len(t)
     return ctx, sources
 
@@ -743,11 +753,11 @@ def build_debrief_route(
     student_query="",
     student_response="",
     dialogue_history="",
-    simulated_incorrect_answer="",
+    learner_error="",
 ):
     gr = _get_graphrag()
     entity_linker = gr.link if gr else None
-    learner_error = simulated_incorrect_answer or student_response
+    learner_error = learner_error or student_response
     return intent_router.route(
         text=student_query,
         document=exam_content,
@@ -765,6 +775,7 @@ def generate_with_security_review(
     exam_content: str,
     alignment_anchors: str = "",
     stage_specific_output_schema: str = "",
+    course_objectives: str = "",
     max_iterations: int = 3,
 ):
     draft = llm.infer([prompt])[0].strip()
@@ -774,6 +785,7 @@ def generate_with_security_review(
         alignment_anchors=alignment_anchors,
         stage=stage,
         stage_specific_output_schema=stage_specific_output_schema,
+        course_objectives=course_objectives,
         max_iterations=max_iterations,
     )
 
@@ -784,7 +796,7 @@ def run_debrief(
     student_response="",
     dialogue_history="",
     alignment_anchors="",
-    simulated_incorrect_answer="",
+    learner_error="",
     subject_domain="",
     ncjmm_process="",
     item_type="",
@@ -796,21 +808,45 @@ def run_debrief(
         student_query,
         student_response,
         dialogue_history,
-        simulated_incorrect_answer,
+        learner_error,
     )
-    evidence, sources = debrief_retrieve(route)
+    course_objectives = "\n".join(
+        part for part in (
+            f"Subject domain: {subject_domain}" if subject_domain else "",
+            f"NCJMM process: {ncjmm_process}" if ncjmm_process else "",
+            f"Item type: {item_type}" if item_type else "",
+        ) if part
+    )
+    alignment_context = "\n".join(
+        part
+        for part in (
+            alignment_anchors,
+            f"Learner-error information: {learner_error}" if learner_error else "",
+            course_objectives,
+        )
+        if part
+    )
     if route.retrieval_mode == BYPASS_RETRIEVAL:
-        out = direct_llm_response(llm, route.queries[0], dialogue_history).strip()
+        draft = direct_llm_response(llm, route.queries[0], dialogue_history).strip()
+        out, reviews = anti_leakage_security.review_and_rewrite(
+            draft,
+            exam_content=exam_content,
+            alignment_anchors=alignment_context,
+            stage=stage,
+            stage_specific_output_schema=stage_specific_output_schema,
+            course_objectives=course_objectives,
+        )
         route_info = route.as_dict()
-        route_info["security_reviews"] = []
-        return out, sources, route_info
+        route_info["security_reviews"] = reviews
+        return out, [], route_info
+    evidence, sources = debrief_retrieve(route)
     prompt = DEBRIEF_PROMPT.format(
         stage=stage,
         stage_specific_output_schema=stage_specific_output_schema,
         routing_decision=json.dumps(route.as_dict(), ensure_ascii=False),
         exam_content=exam_content or "(none)",
         student_query=student_query or "(none)",
-        simulated_incorrect_answer=simulated_incorrect_answer or "(none)",
+        learner_error=learner_error or "(none)",
         student_response=student_response or "(none)",
         subject_domain=subject_domain or "(none)",
         ncjmm_process=ncjmm_process or "(none)",
@@ -818,30 +854,20 @@ def run_debrief(
         alignment_anchors=alignment_anchors or "(none)",
         retrieved_evidence=evidence or "(no retrieved evidence)",
         dialogue_history=dialogue_history or "(none)")
-    alignment_context = "\n".join(
-        part
-        for part in (
-            alignment_anchors,
-            f"Simulated incorrect student answer: {simulated_incorrect_answer}" if simulated_incorrect_answer else "",
-            f"Subject domain: {subject_domain}" if subject_domain else "",
-            f"NCJMM process: {ncjmm_process}" if ncjmm_process else "",
-            f"Item type: {item_type}" if item_type else "",
-        )
-        if part
-    )
     out, reviews = generate_with_security_review(
         prompt,
         stage,
         exam_content,
         alignment_context,
         stage_specific_output_schema,
+        course_objectives,
     )
     route_info = route.as_dict()
     route_info["security_reviews"] = reviews
     return out, sources, route_info
 
-# NNLE answer-only evaluation uses the same routing, retrieval, generation,
-# and safety-review modules as the debriefing workflow.
+# NNLE answer-only evaluation keeps intent routing, retrieval, and generation.
+# The anti-leakage security module is disabled for this benchmark.
 
 ANSWER_ONLY_PROMPT = """You are the LLM generation module of an Agentic-RAG nursing multiple-choice answering system that uses BM25 lexical, vector semantic, and knowledge-graph evidence.
 
@@ -864,37 +890,16 @@ Examination item (stem and options):
 Answer (one letter only):"""
 
 
-def _extract_option_label(text: str) -> str:
-    value = (text or "").strip().upper()
-    m = re.search(r"(?:ANSWER|^|\b)[:\s]*([A-E])(?:\b|\.|$)", value)
-    if m:
-        return m.group(1)
-    letters = re.findall(r"\b([A-E])\b", value)
-    if len(letters) == 1:
-        return letters[0]
-    m2 = re.search(r"([A-E])", value)
-    return m2.group(1) if m2 else ""
-
-
-def generate_answer_with_review(prompt: str, exam_content: str = "", evidence: str = ""):
-    """Generate one draft with qwen3.5:9b, extract its option label, then run the
-    answer-only safety review (qwen3.5:4b) which verifies correctness / evidence
-    and marks image-required items null. Returns (final_label, review, usage, gen_label)."""
-    draft = llm.infer([prompt])[0].strip()
-    usage = getattr(llm, "last_usage", {}) or {}
-    gen_label = _extract_option_label(draft)
-    final_label, review = anti_leakage_security.review_answer_only(
-        gen_label, exam_content=exam_content, evidence=evidence
-    )
-    return final_label, review, usage, gen_label
+def _valid_option_label(text: str) -> str:
+    value = re.sub(r"\s+", "", (text or "").strip().upper())
+    return value if re.fullmatch(r"[A-E]", value) else ""
 
 
 def run_answer_only_mcq(exam_content: str = ""):
-    """Run routing, retrieval, generation, and independent safety review.
+    """Run NNLE answering with routing, retrieval, and generation.
 
-    The same intent router used for debriefing selects hybrid text retrieval or
-    graph-enhanced multihop retrieval. Corpus separation remains an external
-    data-governance and evaluation responsibility.
+    The anti-leakage security module is disabled. An output that is not a
+    single option label is treated as unanswered and scored incorrect.
     """
     route = build_debrief_route(
         stage="mcq_answer_only",
@@ -911,10 +916,13 @@ def run_answer_only_mcq(exam_content: str = ""):
         exam_content=exam_content or "(none)",
         retrieved_evidence=evidence or "(no retrieved evidence)",
     )
-    label, review, usage, gen_label = generate_answer_with_review(prompt, exam_content, evidence)
+    draft = llm.infer([prompt])[0].strip()
+    usage = getattr(llm, "last_usage", {}) or {}
+    label = _valid_option_label(draft)
     route_info = route.as_dict()
-    route_info["security_reviews"] = [review]
-    return label, sources, route_info, usage, gen_label
+    route_info["security_reviews"] = []
+    route_info["anti_leakage_security"] = "disabled"
+    return label, sources, route_info, usage, label
 
 def _split_docx_items(text: str):
     blocks = re.split(r'\n(?=\s*(?:\d{1,3}[\.、)]|第\s*\d+\s*题|问题[:：]|案例))', text)
@@ -1082,11 +1090,49 @@ def _compact_qids(sources):
             qids.append(f"qid={m.group(1)}")
     return qids
 
+
+def learner_release(output: str, sources, route_info: dict) -> dict:
+    """Return only identifiers and release status to the learner.
+
+    Passage text and review records stay out of the response. An operator can
+    write them to a private directory by setting DEBRIEF_AUDIT_DIR.
+    """
+    reviews = list((route_info or {}).get("security_reviews") or [])
+    audit_dir = os.environ.get("DEBRIEF_AUDIT_DIR", "").strip()
+    if audit_dir:
+        path = Path(audit_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        record = {
+            "task_type": (route_info or {}).get("task_type"),
+            "retrieval_mode": (route_info or {}).get("retrieval_mode"),
+            "sources": _compact_qids(sources),
+            "security_reviews": [
+                {
+                    "safe": item.get("safe"),
+                    "risk_type": item.get("risk_type"),
+                    "iteration": item.get("iteration"),
+                    "human_review_required": item.get("human_review_required"),
+                    "released": item.get("released"),
+                    "case_id": item.get("case_id"),
+                }
+                for item in reviews
+            ],
+        }
+        with (path / "debrief_audit.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return {
+        "output": output,
+        "sources": _compact_qids(sources),
+        "task_type": (route_info or {}).get("task_type"),
+        "retrieval_mode": (route_info or {}).get("retrieval_mode"),
+        "human_review_required": any(bool(item.get("human_review_required")) for item in reviews),
+    }
+
 class DebriefRequest(BaseModel):
     stage: str = "debriefing_question_generation"
     exam_content: str = ""
     student_query: str = ""
-    simulated_incorrect_answer: str = ""
+    learner_error: str = ""
     student_response: str = ""
     subject_domain: str = ""
     ncjmm_process: str = ""
@@ -1107,12 +1153,13 @@ async def debrief_rewrite(req: DebriefRequest):
         student_response=req.student_response,
         dialogue_history=req.dialogue_history,
         alignment_anchors=req.alignment_anchors,
-        simulated_incorrect_answer=req.simulated_incorrect_answer,
+        learner_error=req.learner_error,
         subject_domain=req.subject_domain,
         ncjmm_process=req.ncjmm_process,
         item_type=req.item_type,
     )
-    return {"stage": req.stage, "output": out, "sources": sources, "route": route}
+    released = learner_release(out, sources, route)
+    return {"stage": req.stage, **released}
 
 @app.post("/debrief/upload")
 async def debrief_upload(file: UploadFile = File(...)):
@@ -1138,16 +1185,15 @@ async def debrief_upload(file: UploadFile = File(...)):
             "",
         )
         parsed = _parse_debrief_sections(out)
+        released = learner_release(out, sources, route)
         cards.append({
             "q": "；".join(parsed["questions"]),
             "questions": parsed["questions"],
             "explanations": parsed["explanations"],
             "learning": parsed["learning"],
-            "sources": _compact_qids(sources),
-            "route": route,
-            "output": out,
+            **released,
         })
-    return {"count": len(cards), "cards": cards, "extracted_text": text[:2000]}
+    return {"count": len(cards), "cards": cards}
 
 @app.post("/agentic/upload")
 async def agentic_upload(
@@ -1178,16 +1224,14 @@ async def agentic_upload(
             "",
         )
         parsed = _parse_debrief_sections(out)
+        released = learner_release(out, sources, route)
         return {
             "mode": mode,
             "filename": file.filename,
-            "extracted_text": text,
-            "output": out,
             "questions": parsed["questions"],
             "explanations": parsed["explanations"],
             "learning": parsed["learning"],
-            "sources": _compact_qids(sources),
-            "route": route,
+            **released,
         }
     session = session_manager.get_session(session_id or f"upload_{int(time.time()*1000)}")
     question = (query or "请根据上传内容进行护理知识问答和学习解释。").strip()
@@ -1196,7 +1240,6 @@ async def agentic_upload(
     return {
         "mode": mode,
         "filename": file.filename,
-        "extracted_text": text,
         "answer": answer,
         "sources": [],
     }

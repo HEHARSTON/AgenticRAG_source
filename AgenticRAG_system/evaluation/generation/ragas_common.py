@@ -7,6 +7,7 @@
           写入 ragas_scores_common.csv 并打印三线表。
 评审 LLM 固定为 glm-5,temperature=0.2,k=10,嵌入用本地 m3e。
 """
+import hashlib
 import os, sys, csv, json, argparse, types, time, collections, warnings
 warnings.filterwarnings("ignore")
 os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
@@ -56,11 +57,60 @@ def load_data():
             out[qid] = (q, str(ans), [t for _, t in sorted(ctx[qid])[:K]])
     return out
 
+def reasoning_extra_body(model: str) -> dict:
+    """Match the reasoning setting reported for each evaluated model."""
+    name = (model or "").lower()
+    if "kimi-k3.1-pro" in name:
+        return {"enable_thinking": True, "reasoning_effort": "max"}
+    high_effort = (
+        "gpt-5.5",
+        "claude-opus-4.8",
+        "gemini-3.1-pro",
+        "deepseek-v4-pro",
+        "llama-3.3-70b",
+        "qwen3.6-plus",
+        "grok-4.7",
+    )
+    if any(item in name for item in high_effort):
+        return {"reasoning_effort": "high"}
+    return {}
+
+
+PROMPT_INSTRUCTIONS = (
+    "请作为护理教育考后复盘系统的生成模块，仅依据下列参考资料回答。\n"
+    "回答须紧扣复盘任务并说明相关护理概念；不要编造参考资料之外的事实，"
+    "不要复述受保护的试题原文或答案。使用中文，给出完整、可核对的回答。\n"
+    "参考资料:\n{references}\n\n问题:{question}\n回答:"
+)
+
+
 def make_prompt(q, contexts):
     ref = "\n".join(f"[{i+1}] {c}" for i, c in enumerate(contexts))
-    return (f"你是护理 AI 助手。请仅依据下列参考资料回答问题。"
-            f"用一句完整的话作答:复述问题要点并给出明确结论,不要只回复选项字母或单个词。使用中文。\n"
-            f"参考资料:\n{ref}\n\n问题:{q}\n回答:")
+    return PROMPT_INSTRUCTIONS.format(references=ref, question=q)
+
+
+def checkpoint_fingerprint(qids, data, responses, judge, judge_temperature, k) -> str:
+    """Fingerprint questions, model outputs, the prompt, and the judge setup."""
+    samples = []
+    for qid in qids:
+        question, reference, contexts = data[qid]
+        samples.append({
+            "qid": str(qid),
+            "user_input": question,
+            "reference": reference,
+            "contexts": list(contexts),
+            "response": responses.get(qid, responses.get(str(qid), "")),
+        })
+    payload = {
+        "qids": [str(qid) for qid in qids],
+        "samples": samples,
+        "judge": judge,
+        "judge_temperature": judge_temperature,
+        "k": k,
+        "prompt_instructions": PROMPT_INSTRUCTIONS,
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 # ---------------- gen ----------------
 def cmd_gen(a):
@@ -73,7 +123,12 @@ def cmd_gen(a):
         hd = {"x-api-key": a.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         def call(prompt):
             base = {"model": a.model, "max_tokens": 1024, "messages": [{"role": "user", "content": prompt}]}
-            for body in ({**base, "temperature": a.temperature}, base):
+            extra = reasoning_extra_body(a.model)
+            bodies = []
+            if extra:
+                bodies.append({**base, "temperature": a.temperature, "extra_body": extra})
+            bodies.extend(({**base, "temperature": a.temperature}, base))
+            for body in bodies:
                 try:
                     j = requests.post(url, headers=hd, json=body, timeout=120).json()
                     if j.get("content"): return j["content"][0]["text"].strip()
@@ -84,12 +139,21 @@ def cmd_gen(a):
         gen = OpenAI(api_key=a.api_key, base_url=a.base_url)
         def call(prompt):
             kw = {"model": a.model, "messages": [{"role": "user", "content": prompt}]}
-            for use_t in (True, False):
+            extra = reasoning_extra_body(a.model)
+            attempts = []
+            if extra:
+                attempts.append({**kw, "temperature": a.temperature, "extra_body": extra})
+            attempts.extend(({**kw, "temperature": a.temperature}, kw))
+            for payload in attempts:
                 try:
-                    r = gen.chat.completions.create(temperature=a.temperature, **kw) if use_t \
-                        else gen.chat.completions.create(**kw)
-                    return (r.choices[0].message.content or "").strip()
-                except Exception: continue
+                    temperature = payload.pop("temperature", None)
+                    if temperature is None:
+                        response = gen.chat.completions.create(**payload)
+                    else:
+                        response = gen.chat.completions.create(temperature=temperature, **payload)
+                    return (response.choices[0].message.content or "").strip()
+                except Exception:
+                    continue
             return ""
     t0 = time.time(); blocked = []
     for i, (qid, (q, ref, ctx)) in enumerate(sorted(data.items()), 1):
@@ -115,7 +179,6 @@ def cmd_score(a):
     def nonempty(t): return sum(1 for q in data if cache[t].get(q, "").strip())
     print(f"共同有效题: {len(common)} / {len(data)}  (各底座非空 = "
           + ", ".join(f"{t}:{nonempty(t)}" for t in tags) + ")")
-    print("共同 qid:", common)
 
     from ragas import EvaluationDataset, SingleTurnSample, evaluate
     from ragas.llms import LangchainLLMWrapper
@@ -124,12 +187,11 @@ def cmd_score(a):
     from ragas.run_config import RunConfig
     from langchain_openai import ChatOpenAI
     from langchain_huggingface import HuggingFaceEmbeddings
-    # 推理型评审模型 glm-5 默认启用思考模式，单次调用较慢，可能导致 RAGAS 任务超时。
-    # enable_thinking=False 关闭思考(8s->3.6s),DashScope 兼容端点接受该参数。
-    jkw = {"extra_body": {"enable_thinking": False}} if "dashscope" in (a.judge_base_url or "") else {}
+    judge_extra = reasoning_extra_body(a.judge)
+    judge_kwargs = {"model_kwargs": {"extra_body": judge_extra}} if judge_extra else {}
     judge = LangchainLLMWrapper(ChatOpenAI(model=a.judge, api_key=a.judge_key, base_url=a.judge_base_url,
-                                           temperature=a.judge_temperature, model_kwargs=jkw,
-                                           timeout=60, max_retries=2))  # 单次 60s 超时,卡住快速失败重试
+                                           temperature=a.judge_temperature, timeout=60, max_retries=2,
+                                           **judge_kwargs))
     emb = LangchainEmbeddingsWrapper(HuggingFaceEmbeddings(
             model_name=os.path.join(REPO_ROOT, "pre_train_model", "m3e-large"),
             model_kwargs={"device": getattr(a, "emb_device", "cuda")}))
@@ -143,12 +205,18 @@ def cmd_score(a):
     rows = []; perq = []   # perq: 逐题分数(配对显著性检验用)
     for t in tags:
         cpath = ckpt_dir + f"/{t}.json"
+        fingerprint = checkpoint_fingerprint(
+            common, data, cache[t], a.judge, a.judge_temperature, K,
+        )
         if os.path.isfile(cpath):
             rec = json.load(open(cpath, encoding="utf-8"))
-            if len(rec.get("perq", [])) == len(common):
-                rows.append(rec["agg"]); perq.extend(rec["perq"])
-                print(f"\n=== RAGAS [{t}] 已有 checkpoint,跳过(n={len(rec['perq'])}) ===")
+            cached_rows = rec.get("perq", [])
+            same_items = [row.get("qid") for row in cached_rows] == [str(qid) for qid in common]
+            if rec.get("fingerprint") == fingerprint and same_items and len(cached_rows) == len(common):
+                rows.append(rec["agg"]); perq.extend(cached_rows)
+                print(f"\n=== RAGAS [{t}] 已有匹配 checkpoint,跳过(n={len(cached_rows)}) ===")
                 continue
+            print(f"\n=== RAGAS [{t}] checkpoint 与当前题目、输出或评审配置不一致,重新评分 ===")
         samples = [SingleTurnSample(user_input=data[q][0], retrieved_contexts=data[q][2],
                                     response=cache[t][q], reference=data[q][1]) for q in common]
         print(f"\n=== RAGAS [{t}] 共同子集 n={len(samples)} ===")
@@ -163,9 +231,13 @@ def cmd_score(a):
         agg = {"tag": t, "judge": a.judge, "n_common": len(samples), "k": K,
                "time": time.strftime("%Y-%m-%d %H:%M"),
                **{c: sc[c] for c in mc}, **{c+"_sd": sd[c] for c in mc}}
-        pq = [{"tag": t, "qid": q, **{c: float(df[c].iloc[qi]) for c in mc}}
-              for qi, q in enumerate(common)]   # df 行序 == common 顺序
-        json.dump({"agg": agg, "perq": pq}, open(cpath, "w", encoding="utf-8"), ensure_ascii=False)
+        pq = [{"tag": t, "qid": str(q), **{c: float(df[c].iloc[qi]) for c in mc}}
+              for qi, q in enumerate(common)]
+        json.dump(
+            {"fingerprint": fingerprint, "agg": agg, "perq": pq},
+            open(cpath, "w", encoding="utf-8"),
+            ensure_ascii=False,
+        )
         print(f"  [checkpoint] -> {cpath}")
         rows.append(agg); perq.extend(pq)
     out = BASE + "/ragas_scores_common.csv"
@@ -183,22 +255,28 @@ def cmd_score(a):
         for r in perq: w.writerow({k: r.get(k, "") for k in pkeys})
     print(f"已写出逐题分数 -> {perq_out}")
 
-# ---------------- cli ----------------
-ap = argparse.ArgumentParser()
-sub = ap.add_subparsers(dest="cmd", required=True)
-g = sub.add_parser("gen")
-g.add_argument("--tag", required=True); g.add_argument("--model", required=True)
-g.add_argument("--base-url", required=True); g.add_argument("--api-key", required=True)
-g.add_argument("--backend-format", default="openai", choices=["openai", "anthropic"])
-g.add_argument("--temperature", type=float, default=0.2)
-g.set_defaults(func=cmd_gen)
-s = sub.add_parser("score")
-s.add_argument("--tags", required=True)
-s.add_argument("--judge", default="glm-5")
-s.add_argument("--judge-base-url", default=os.environ.get("RAGAS_JUDGE_BASE_URL"))
-s.add_argument("--judge-key", default=os.environ.get("RAGAS_JUDGE_API_KEY", os.environ.get("OPENAI_API_KEY")))
-s.add_argument("--judge-temperature", type=float, default=0.2)
-s.add_argument("--emb-device", default="cuda", choices=["cuda", "cpu"], help="m3e 嵌入设备;GPU 紧张时用 cpu")
-s.set_defaults(func=cmd_score)
-a = ap.parse_args()
-a.func(a)
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    generate = sub.add_parser("gen")
+    generate.add_argument("--tag", required=True)
+    generate.add_argument("--model", required=True)
+    generate.add_argument("--base-url", required=True)
+    generate.add_argument("--api-key", required=True)
+    generate.add_argument("--backend-format", default="openai", choices=["openai", "anthropic"])
+    generate.add_argument("--temperature", type=float, default=0.2)
+    generate.set_defaults(func=cmd_gen)
+    score = sub.add_parser("score")
+    score.add_argument("--tags", required=True)
+    score.add_argument("--judge", default="glm-5")
+    score.add_argument("--judge-base-url", default=os.environ.get("RAGAS_JUDGE_BASE_URL"))
+    score.add_argument("--judge-key", default=os.environ.get("RAGAS_JUDGE_API_KEY", os.environ.get("OPENAI_API_KEY")))
+    score.add_argument("--judge-temperature", type=float, default=0.2)
+    score.add_argument("--emb-device", default="cuda", choices=["cuda", "cpu"])
+    score.set_defaults(func=cmd_score)
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

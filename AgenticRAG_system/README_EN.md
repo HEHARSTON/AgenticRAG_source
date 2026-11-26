@@ -4,7 +4,7 @@
 
 This repository provides the implementation of an Agentic-RAG system for post-examination debriefing in nursing education. The system integrates intent routing, BM25 and dense-vector retrieval, knowledge graph-enhanced retrieval, response generation, and examination-content safety review.
 
-The NEKG extraction workflow uses `gpt-5.5` with a temperature of 0.2. BM25 and dense-vector retrieval results are combined using reciprocal rank fusion. RAGAS evaluation uses `glm-5` with a temperature of 0.2 and `k=10`. The NNLE evaluation follows the complete four-module workflow comprising intent routing, retrieval, generation, and safety review.
+The NEKG extraction workflow uses `gpt-5.5` with a temperature of 0.2. BM25 and dense-vector retrieval results are combined using reciprocal rank fusion. RAGAS evaluation uses `glm-5` with a temperature of 0.2 and `k=10`. For the NNLE accuracy benchmark, the anti-leakage security module is disabled, while intent routing, retrieval, and generation remain active. Outputs that are not a single option label stay in the denominator and are scored incorrect.
 
 ## Repository Contents
 
@@ -12,7 +12,7 @@ The NEKG extraction workflow uses `gpt-5.5` with a temperature of 0.2. BM25 and 
 - `knowledge_graph/`: Markdown parsing, entity-relation extraction, and Neo4j import scripts.
 - `evaluation/`: retrieval ablation, RAGAS evaluation, and NNLE evaluation scripts.
 
-The `/debrief/rewrite` endpoint accepts examination content, a simulated incorrect response, subject domain, NCJMM process, item type, learner reflection, and private alignment information. The generation module produces three progressive questions for conceptual identification, reasoning calibration, and clinical transfer. During the post-interaction stage, it also returns matched explanations, learning recommendations, and traceable evidence sources.
+The `/debrief/rewrite` endpoint accepts examination content, learner-error information, subject domain, NCJMM process, item type, learner reflection, and private alignment information. The generation module produces three progressive questions for conceptual identification, reasoning calibration, and clinical transfer. During the post-interaction stage, it also returns matched explanations, learning recommendations, and traceable evidence sources. Drafts that fail review are rewritten up to three times. If risk remains, the draft is withheld and referred for human review.
 
 ## Required Private Resources
 
@@ -29,7 +29,7 @@ In the post-examination debriefing setting, authorized and expert-reviewed item 
 
 ## Local Setup
 
-Python 3.10 to 3.13 is recommended. Create an isolated environment and copy `.env.example` to a local `.env` file.
+Statistical analyses use Python 3.13. Copy `.env.example` to a local `.env` file.
 
 ```bash
 python -m pip install -r requirements.txt

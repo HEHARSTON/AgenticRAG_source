@@ -1,9 +1,14 @@
 import os
+import sys
 import json
 import glob
 import re
+from pathlib import Path
 from tqdm import tqdm
 from py2neo import Graph, Node, Relationship, NodeMatcher
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from nekg_schema import refine_triple
 
 def connect_neo4j(uri, username, password):
     """连接Neo4j数据库"""
@@ -228,8 +233,15 @@ def process_entity_relations(graph, result, section_node, entity_nodes, matcher)
     entities_created = 0
     relations_created = 0
     
-    # 第一轮：创建实体
+    refined = []
     for item in result:
+        triple = refine_triple(item)
+        if triple is None:
+            continue
+        refined.append(triple)
+
+    # 第一轮：创建实体
+    for item in refined:
         try:
             # 提取五元组数据
             subject_name = item.get("subject")
@@ -274,7 +286,7 @@ def process_entity_relations(graph, result, section_node, entity_nodes, matcher)
             # 继续处理下一个实体
     
     # 第二轮：创建关系
-    for item in result:
+    for item in refined:
         try:
             subject_name = item.get("subject")
             object_name = item.get("object")
@@ -340,8 +352,17 @@ def import_hierarchical_to_neo4j(json_dir, neo4j_uri, neo4j_username, neo4j_pass
         print(f"错误详细信息: {json_dir}")
 
 if __name__ == "__main__":
-    # 配置参数
-    json_dir = os.path.join("data", "json")  # 解析后的JSON文件目录
+    repo_root = Path(__file__).resolve().parents[1]
+    configured = os.environ.get("NEKG_JSON_DIR", "")
+    candidates = []
+    if configured:
+        configured_path = Path(configured)
+        candidates.append(configured_path if configured_path.is_absolute() else repo_root / configured_path)
+    candidates.extend([
+        repo_root / "private_data" / "NEKG" / "json",
+        Path(__file__).resolve().parent / "data" / "json",
+    ])
+    json_dir = next((str(path) for path in candidates if path.exists()), str(candidates[0]))
     neo4j_uri = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
     neo4j_username = os.environ.get("NEO4J_USERNAME", "neo4j")
     neo4j_password = os.environ.get("NEO4J_PASSWORD")

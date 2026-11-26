@@ -80,7 +80,8 @@ def finalize_text_block(text_lines, target_list):
 
 def parse_markdown(md_content, source_path):
     """解析 Markdown 内容并返回层级结构字典 (移除逐行过滤，添加后处理过滤)"""
-    root = {"source_file": source_path.as_posix(), "content_tree": []}
+    subject = re.sub(r"^\d+\.", "", source_path.stem)
+    root = {"source_file": source_path.as_posix(), "subject": subject, "content_tree": []}
     node_stack = []  # 存储 (节点引用, 层级) 的元组
     current_text_lines = []
 

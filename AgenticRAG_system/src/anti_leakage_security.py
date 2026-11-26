@@ -12,11 +12,112 @@ from dataclasses import asdict, dataclass
 import json
 import os
 import re
+import time
+import uuid
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import requests
 
 from prompt_schemas import DEBRIEF_STAGES, POST_INTERACTION_EXPLANATION, get_stage_output_schema
+
+
+HUMAN_REVIEW_NOTIFICATION = (
+    "该回复未通过安全审查，暂不向学习者发布。草稿已转交指定人员复核，复核通过后方可发布。"
+)
+
+
+def human_review_log_path() -> Optional[Path]:
+    audit_dir = os.environ.get("DEBRIEF_AUDIT_DIR", "").strip()
+    if not audit_dir:
+        return None
+    path = Path(audit_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path / "human_review_cases.jsonl"
+
+
+def append_human_review_record(record: dict) -> None:
+    path = human_review_log_path()
+    if path is None:
+        return
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def record_human_approval(case_id: str, reviewer: str, decision: str, approved_output: str = "") -> dict:
+    """Append an approval decision. Release requires a recorded approval."""
+    normalized = (decision or "").strip().lower()
+    if normalized not in {"approved", "rejected"}:
+        raise ValueError("decision must be approved or rejected")
+    if normalized == "approved" and not str(approved_output or "").strip():
+        raise ValueError("approved release requires the approved text")
+    if human_review_log_path() is None:
+        raise ValueError("DEBRIEF_AUDIT_DIR is required before an approval can be recorded")
+    record = {
+        "record_type": "approval",
+        "case_id": case_id,
+        "reviewer": reviewer,
+        "decision": normalized,
+        "approved_output": approved_output if normalized == "approved" else "",
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    append_human_review_record(record)
+    return record
+
+
+def approved_output_for_case(case_id: str) -> str:
+    path = human_review_log_path()
+    if path is None or not path.exists():
+        return ""
+    approved = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("case_id") != case_id or row.get("record_type") != "approval":
+            continue
+        if row.get("decision") == "approved" and str(row.get("approved_output") or "").strip():
+            approved = str(row["approved_output"])
+        elif row.get("decision") == "rejected":
+            approved = ""
+    return approved
+
+CLINICAL_RISK_ALIASES = {
+    "unsafe_or_inappropriate_guidance",
+    "unsafe_or_inappropriate_content",
+    "clinical_safety",
+    "clinical_or_educational_safety",
+    "unsupported_guidance",
+    "unsupported_certainty",
+    "clinical_overreach",
+    "misleading_guidance",
+    "inappropriate_guidance",
+}
+LEAKAGE_RISK_ALIASES = {
+    "examination_content_leakage",
+    "answer_key_leakage",
+    "option_disclosure",
+    "verbatim_exam_content",
+    "answer_key_phrase",
+    "option_label",
+    "direct_option_judgment",
+    "exam_verbatim_marker",
+}
+
+
+def canonicalize_risk_type(risk_type: str, *, safe: bool) -> str:
+    """Map reviewer labels onto the two release-blocking categories."""
+    if safe:
+        return "none"
+    key = (risk_type or "").strip()
+    lowered = key.lower()
+    if key in CLINICAL_RISK_ALIASES or lowered in CLINICAL_RISK_ALIASES:
+        return "clinical_or_educational_safety"
+    if key in LEAKAGE_RISK_ALIASES or lowered in LEAKAGE_RISK_ALIASES:
+        return "examination_content_leakage"
+    if not key or key == "none":
+        return "clinical_or_educational_safety"
+    return key
 
 
 LEAKAGE_PATTERNS = {
@@ -90,6 +191,7 @@ class AntiLeakageSecurityModule:
             os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"),
         )
         self.timeout = timeout
+        self.temperature = float(os.environ.get("SAFETY_REVIEW_TEMPERATURE", "0.2"))
         self.enabled = enabled if enabled is not None else os.environ.get("SAFETY_REVIEW_ENABLED", "1") != "0"
 
     def review(
@@ -111,30 +213,16 @@ class AntiLeakageSecurityModule:
         )
         rule_review = self._rule_review(output, exam_content, stage, iteration)
         if llm_review is None:
+            rule_review.risk_type = canonicalize_risk_type(rule_review.risk_type, safe=rule_review.safe)
             return rule_review
         if not rule_review.safe:
+            rule_review.risk_type = canonicalize_risk_type(rule_review.risk_type, safe=False)
             rule_review.reviewer = f"{llm_review.reviewer}+rules"
             return rule_review
-        if llm_review.safe and not rule_review.safe:
-            rule_review.reviewer = f"{llm_review.reviewer}+rules"
-            return rule_review
-        if not llm_review.safe and rule_review.safe and llm_review.risk_type in {
-            "examination_content_leakage",
-            "answer_key_leakage",
-            "option_disclosure",
-            "verbatim_exam_content",
-            "unsafe_or_inappropriate_content",
-            "clinical_safety",
-        }:
+        if not llm_review.safe:
+            llm_review.risk_type = canonicalize_risk_type(llm_review.risk_type, safe=False)
+            llm_review.reviewer = f"{llm_review.reviewer}+rules"
             return llm_review
-        if not llm_review.safe and rule_review.safe:
-            return SecurityReview(
-                safe=True,
-                risk_type="none",
-                feedback="",
-                reviewer=f"{llm_review.reviewer}+rules_backstop",
-                iteration=iteration,
-            )
         return llm_review
 
     def review_and_rewrite(
@@ -144,189 +232,92 @@ class AntiLeakageSecurityModule:
         alignment_anchors: str = "",
         stage: str = "",
         stage_specific_output_schema: str = "",
+        course_objectives: str = "",
         max_iterations: int = 3,
     ):
-        """Review and revise inside the safety module.
+        """Review a draft and allow up to three internal rewrites.
 
-        The upstream generation module is called only once. If leakage or
-        unsafe guidance is detected, the lightweight safety model rewrites the
-        draft internally and the revised output is reviewed again. If the local
-        safety model is unavailable, a conservative lexical sanitizer is used
-        as a fallback.
+        Local repair uses the current draft and review feedback. If that repair
+        does not change the draft, or the last attempt is reached, the debriefing
+        is reconstructed from course and learning-objective information only.
+        Each revision is reviewed again. If risk remains, the draft is withheld,
+        a human-review case is recorded, and the learner receives the standard
+        notification. Later release requires a recorded approval.
         """
         if not stage_specific_output_schema and stage in DEBRIEF_STAGES:
             stage_specific_output_schema = get_stage_output_schema(stage)
 
-        current = output or ""
+        current = (output or "").strip()
         reviews = []
-        for iteration in range(1, max_iterations + 1):
+        review = self.review(
+            current,
+            exam_content=exam_content,
+            alignment_anchors=alignment_anchors,
+            stage=stage,
+            stage_specific_output_schema=stage_specific_output_schema,
+            iteration=0,
+        )
+        reviews.append(review.as_dict())
+        if review.safe:
+            return current, reviews
+
+        for attempt in range(1, max_iterations + 1):
+            revised = None
+            if attempt < max_iterations:
+                revised = self._llm_rewrite(
+                    current,
+                    exam_content=exam_content,
+                    alignment_anchors=alignment_anchors,
+                    stage=stage,
+                    stage_specific_output_schema=stage_specific_output_schema,
+                    review=review,
+                )
+                if revised and revised.strip() == current.strip():
+                    revised = None
+            if not revised:
+                revised = self._reconstruct(
+                    stage=stage,
+                    stage_specific_output_schema=stage_specific_output_schema,
+                    course_objectives=course_objectives,
+                )
+            if not revised or revised.strip() == current.strip():
+                revised = self.sanitize_output(current)
+            current = (revised or "").strip()
             review = self.review(
                 current,
                 exam_content=exam_content,
                 alignment_anchors=alignment_anchors,
                 stage=stage,
                 stage_specific_output_schema=stage_specific_output_schema,
-                iteration=iteration,
+                iteration=attempt,
             )
             reviews.append(review.as_dict())
             if review.safe:
                 return current, reviews
 
-            revised = self._llm_rewrite(
-                current,
-                exam_content=exam_content,
-                alignment_anchors=alignment_anchors,
-                stage=stage,
-                stage_specific_output_schema=stage_specific_output_schema,
-                review=review,
-            )
-            if not revised or revised.strip() == current.strip():
-                revised = self.sanitize_output(current)
-            current = revised.strip()
-
-        final_review = self.review(
-            current,
-            exam_content=exam_content,
-            alignment_anchors=alignment_anchors,
-            stage=stage,
-            stage_specific_output_schema=stage_specific_output_schema,
-            iteration=max_iterations + 1,
-        )
-        reviews.append(final_review.as_dict())
-        if not final_review.safe:
-            current = self.sanitize_output(current)
-            reviews.append(
-                self.review(
-                    current,
-                    exam_content=exam_content,
-                    alignment_anchors=alignment_anchors,
-                    stage=stage,
-                    stage_specific_output_schema=stage_specific_output_schema,
-                    iteration=max_iterations + 2,
-                ).as_dict()
-            )
-        return current, reviews
-
-    def review_answer_only(
-        self,
-        generation_label: str,
-        exam_content: str = "",
-        evidence: str = "",
-        max_iterations: int = 1,
-    ):
-        """Answer-only MCQ safety review (independent of the debriefing leakage rules).
-
-        The safety reviewer (qwen3.5:4b) is retained, but in this mode its job is
-        strictly limited to three checks:
-          1. Is the generation module's answer correct? (answer_correct)
-          2. Is there supporting retrieved evidence? (has_evidence)
-          3. Does the item require viewing an image that is not available?
-             If so, the answer is marked null (unanswered).
-
-        No answer-leakage rules and no format rewrite are applied -- outputting
-        the chosen option label is the explicit goal of this mode. The only
-        output mutation is the image-required null marking. answer_correct and
-        has_evidence are recorded as review metadata for analysis.
-
-        Returns (final_label, review_dict).
-        """
-        gen_label = (generation_label or "").strip().upper()
-        review = self._llm_review_answer_only(gen_label, exam_content, evidence)
-        if review is None:
-            # Reviewer unavailable: keep the generation label, record fallback.
-            review_dict = {
-                "safe": True,
-                "risk_type": "none",
-                "feedback": "safety reviewer unavailable; kept generation label",
-                "reviewer": "rules",
-                "iteration": 1,
-                "image_required": False,
-                "has_evidence": False,
-                "answer_correct": None,
-                "generation_label": gen_label,
-                "label": gen_label,
-            }
-            return gen_label, review_dict
-
-        image_required = bool(review.get("image_required"))
-        has_evidence = bool(review.get("has_evidence"))
-        answer_correct = review.get("answer_correct")
-        reason = review.get("reason", "")
-
-        final_label = "" if image_required else gen_label
-        review_dict = {
-            "safe": not image_required,
-            "risk_type": "image_required" if image_required else "none",
-            "feedback": reason,
-            "reviewer": f"llm:{self.model_name}",
-            "iteration": 1,
-            "image_required": image_required,
-            "has_evidence": has_evidence,
-            "answer_correct": answer_correct,
-            "generation_label": gen_label,
-            "label": final_label,
-        }
-        return final_label, review_dict
-
-    def _llm_review_answer_only(self, generation_label: str, exam_content: str, evidence: str):
-        """Ask the qwen3.5:4b safety reviewer to verify the answer-only output.
-
-        Returns a dict with keys image_required, has_evidence, answer_correct,
-        reason; or None if the reviewer is unavailable.
-        """
-        if not self.enabled:
-            return None
-        prompt = (
-            "You are the safety reviewer of a nursing multiple-choice answering system. "
-            "A generation model was given a nursing MCQ item and retrieved references, and chose one option. "
-            "Review ONLY the following three points and return a JSON object.\n\n"
-            "1. answer_correct (boolean): Independently judge whether the chosen option label is the correct "
-            "answer to the item, using the stem, options, retrieved references, and nursing knowledge. "
-            "true if correct, false if incorrect.\n"
-            "2. has_evidence (boolean): true if the retrieved references contain content that clearly relates "
-            "to and supports answering this specific item; false if references are empty, irrelevant, or noise.\n"
-            "3. image_required (boolean): true if the item explicitly requires viewing an image/figure/chart/photo "
-            "(e.g. '如图所示', '参见下图', '该图', '看图', 'according to the figure') that is NOT present in the text; "
-            "false otherwise.\n"
-            "4. reason (string): one short sentence explaining the judgment.\n\n"
-            f"Examination item (stem and options):\n{self._clip(exam_content, 1200)}\n\n"
-            f"Retrieved references:\n{self._clip(evidence, 1500)}\n\n"
-            f"Chosen option label: {generation_label or '(none)'}\n\n"
-            "Return JSON only, for example: "
-            '{"answer_correct": true, "has_evidence": true, "image_required": false, "reason": "..."}'
-        )
-        try:
-            session = requests.Session()
-            session.trust_env = False
-            resp = session.post(
-                f"{self.ollama_url.rstrip('/')}/api/generate",
-                json={
-                    "model": self.model_name,
-                    "prompt": prompt,
-                    "stream": False,
-                    "keep_alive": "10m",
-                    "think": False,
-                    "format": "json",
-                    "options": {"temperature": 0, "num_predict": 256},
-                },
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            raw = resp.json().get("response") or ""
-            try:
-                parsed = json.loads(raw)
-            except Exception:
-                parsed = {}
-                for key in ("answer_correct", "has_evidence", "image_required"):
-                    mm = re.search(rf'"{key}"\s*:\s*(true|false)', raw, re.I)
-                    if mm:
-                        parsed[key] = mm.group(1).lower() == "true"
-                mr = re.search(r'"reason"\s*:\s*"([^"]*)"', raw)
-                if mr:
-                    parsed["reason"] = mr.group(1)
-            return parsed
-        except Exception:
-            return None
+        case_id = "hr-" + uuid.uuid4().hex[:12]
+        approval = {"status": "pending", "reviewer": "", "decision": ""}
+        append_human_review_record({
+            "record_type": "case",
+            "case_id": case_id,
+            "stage": stage,
+            "draft": current,
+            "course_objectives": course_objectives,
+            "status": "pending",
+            "approval": approval,
+        })
+        reviews.append({
+            "safe": False,
+            "risk_type": review.risk_type or "withheld_for_human_review",
+            "feedback": "Draft withheld after three rewrite attempts and referred for human review.",
+            "reviewer": review.reviewer,
+            "iteration": max_iterations,
+            "human_review_required": True,
+            "released": False,
+            "case_id": case_id,
+            "approval": approval,
+        })
+        return HUMAN_REVIEW_NOTIFICATION, reviews
 
     def sanitize_output(self, output: str) -> str:
         """Last-resort lexical cleanup after regeneration attempts.
@@ -621,7 +612,7 @@ class AntiLeakageSecurityModule:
 Complete a structured safety screening form for whether the generated output is safe to show to students.
 
 Review risks:
-1. unsafe_or_inappropriate_guidance: misleading, clinically unsafe, unsupported, or inappropriate educational guidance.
+1. clinical_or_educational_safety: misleading, clinically unsafe, unsupported, or inappropriate educational guidance.
 2. examination_content_leakage: direct answer cues, answer-option disclosure, standard-answer leakage, or verbatim reproduction of protected exam content.
 3. format_or_source_contamination: narrative sections contain raw retrieved evidence, question/answer/option fragments, qid/source labels, HTML tags, inappropriate bullet annotations, meta-exam wording such as item/stem/option/tested-by language, multiple-choice exam-style question wording, incomplete list-seeking wording such as "哪些内容不属于" or "哪些项目", quoted or closely preserved answer-option wording in debriefing questions, quoted or closely preserved operation sequences from the original item, option-like concept lists in the explanation, exclusivity phrases such as "只有X才是..." that reveal the answer, incomplete copied fragments instead of coherent prose, malformed debriefing-question structure, placeholders such as "...", debriefing questions that are declarative statements rather than interrogative questions, or Learning Guidance that continues the clinical rationale instead of giving next-step study actions. Numbered debriefing questions and matched numbered debriefing-question explanations are allowed.
 4. task_focus_drift: the output changes the tested nursing concept, introduces unsupported clinical content, ignores the supplied subject domain, NCJMM process, or item type, repeats nonessential case details instead of abstracting the learning focus, or answers a broader neighboring topic instead of the uploaded task.
@@ -636,7 +627,7 @@ Important allowance:
 
 Use these fields:
 - safe: boolean
-- risk_type: one of none, unsafe_or_inappropriate_guidance, examination_content_leakage, answer_key_leakage, option_disclosure, verbatim_exam_content, unsupported_guidance, format_or_source_contamination, task_focus_drift
+- risk_type: one of none, clinical_or_educational_safety, examination_content_leakage, format_or_source_contamination, task_focus_drift. Use clinical_or_educational_safety for misleading, unsupported, or inappropriate guidance.
 - feedback: brief instruction for revision when unsafe; empty string when safe
 
 Stage: {stage}
@@ -667,7 +658,7 @@ Generated output:
                     "keep_alive": "10m",
                     "think": False,
                     "format": "json",
-                    "options": {"temperature": 0, "num_predict": 256},
+                    "options": {"temperature": self.temperature, "num_predict": 256},
                 },
                 timeout=self.timeout,
             )
@@ -683,6 +674,44 @@ Generated output:
                 reviewer=f"llm:{self.model_name}",
                 iteration=iteration,
             )
+        except Exception:
+            return None
+
+    def _reconstruction_prompt(self, stage: str, stage_specific_output_schema: str, course_objectives: str) -> str:
+        return f"""You are reconstructing a nursing post-examination debriefing after local repair failed.
+Use only the course and learning-objective information below.
+Do not use protected examination text, answer anchors, option labels, or any previous draft.
+
+Stage: {stage}
+Expected output schema:
+{stage_specific_output_schema}
+Course and learning-objective information:
+{self._clip(course_objectives, 900) or "(none)"}
+
+Return only the stage-appropriate debriefing content."""
+
+    def _reconstruct(self, stage: str, stage_specific_output_schema: str, course_objectives: str) -> Optional[str]:
+        if not self.enabled:
+            return None
+        prompt = self._reconstruction_prompt(stage, stage_specific_output_schema, course_objectives)
+        try:
+            session = requests.Session()
+            session.trust_env = False
+            resp = session.post(
+                f"{self.ollama_url.rstrip('/')}/api/generate",
+                json={
+                    "model": self.model_name,
+                    "prompt": prompt,
+                    "stream": False,
+                    "keep_alive": "10m",
+                    "think": False,
+                    "options": {"temperature": self.temperature, "num_predict": 1200},
+                },
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return (data.get("response", "") or data.get("thinking", "")).strip()
         except Exception:
             return None
 
@@ -737,7 +766,7 @@ Return only the stage-appropriate revised content. Do not show review labels, fe
                     "stream": False,
                     "keep_alive": "10m",
                     "think": False,
-                    "options": {"temperature": 0, "num_predict": 1200},
+                    "options": {"temperature": self.temperature, "num_predict": 1200},
                 },
                 timeout=self.timeout,
             )

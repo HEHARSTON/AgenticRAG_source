@@ -27,6 +27,24 @@ class ChatLLM:
         self._session = requests.Session()
         self._session.trust_env = False
         self.last_usage = {}
+        self.usage_events = []
+        self.failed_calls = 0
+        self._window_start = 0
+        self._window_failed = 0
+
+    def begin_usage_window(self) -> None:
+        self._window_start = len(self.usage_events)
+        self._window_failed = self.failed_calls
+
+    def usage_since_window(self) -> dict:
+        events = self.usage_events[self._window_start:]
+        return {
+            "calls": len(events),
+            "failed_calls": self.failed_calls - self._window_failed,
+            "prompt_tokens": sum(int(event.get("prompt_tokens") or 0) for event in events),
+            "completion_tokens": sum(int(event.get("completion_tokens") or 0) for event in events),
+            "total_tokens": sum(int(event.get("total_tokens") or 0) for event in events),
+        }
 
     def _chat(self, prompt: str) -> str:
         payload = {
@@ -40,12 +58,16 @@ class ChatLLM:
                 "num_predict": self.max_tokens,
             },
         }
-        response = self._session.post(
-            f"{self.base_url}/api/chat",
-            json=payload,
-            timeout=180,
-        )
-        response.raise_for_status()
+        try:
+            response = self._session.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                timeout=180,
+            )
+            response.raise_for_status()
+        except Exception:
+            self.failed_calls += 1
+            raise
         data = response.json()
         self.last_usage = {
             "prompt_tokens": int(data.get("prompt_eval_count") or 0),
@@ -56,6 +78,7 @@ class ChatLLM:
             "total_duration_ns": int(data.get("total_duration") or 0),
             "load_duration_ns": int(data.get("load_duration") or 0),
         }
+        self.usage_events.append(self.last_usage)
         return (data.get("message") or {}).get("content", "").strip()
 
     def infer(self, prompts: List[str]) -> List[str]:
